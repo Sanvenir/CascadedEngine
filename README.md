@@ -10,6 +10,10 @@
 python build.py --config Debug
 ```
 
+Windows 默认自动查找 Visual Studio 并调用 vcvars64。已有 x64 开发者命令行环境时，可在当前会话设 `CASCADED_USE_DEV_SHELL=1`，保留现有 PATH、INCLUDE 和 LIB。需能直接找到 cl、link、rc、cmake 和 ninja。用 `python Tools/test_build_environment.py` 验证两种模式的选择。
+
+首次配置前可设置 `DOTNET_ROOT` 指向含 win-x64 Host pack 的 .NET SDK。找不到时继续查找系统安装目录。`CALIB_CLANG_DIR` 可指定包含 `bin/x64/libclang.dll`、`lib/x64/libclang.lib` 与 `include/clang-c` 的 LLVM 根目录，CodeGen 已有的 CMake 缓存优先。
+
 产物在 `out/build/x64-debug/bin/`。测试三层：
 
 - `CoreTests.exe` —— 纯逻辑（序列化/哈希/反射/绑定形状）。

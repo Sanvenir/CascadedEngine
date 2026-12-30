@@ -10,7 +10,11 @@ project(CodeGen CXX)
 # (consistent with the project's FetchContent/CPM pattern, which downloads deps rather than
 # committing binaries) — we reference a directory containing it, defaulting to CACodeGen's vendored
 # copy. Override with -DCALIB_CLANG_DIR=<dir-that-contains-bin/x64/libclang.dll>.
-set(CALIB_CLANG_DIR "E:/Projects/CACodeGen/ExternalLibraries/LLVM" CACHE PATH
+set(_clang_default "E:/Projects/CACodeGen/ExternalLibraries/LLVM")
+if(NOT "$ENV{CALIB_CLANG_DIR}" STREQUAL "")
+    file(TO_CMAKE_PATH "$ENV{CALIB_CLANG_DIR}" _clang_default)
+endif()
+set(CALIB_CLANG_DIR "${_clang_default}" CACHE PATH
     "Dir containing bin/x64/libclang.dll + lib/x64/libclang.lib + include/clang-c")
 
 if(NOT EXISTS "${CALIB_CLANG_DIR}/bin/x64/libclang.dll")

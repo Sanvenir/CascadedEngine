@@ -7,11 +7,19 @@ file(GLOB_RECURSE Header_List "*.h")
 # nethost：用已装的 .NET Host pack 里的那一份（不写死版本号 —— 原型把它写死成 8.0.4，本机没有那个版本）。
 # 找不到时**不让构建失败**：引擎照样能编出来，运行期由 CSharpHost 报"找不到 nethost / hostfxr 并列出找过的路径"
 # （这条是 csharp-host spec 里的硬判据，交给运行期报比交给 configure 报更符合"失败必须响"）。
-file(GLOB NETHOST_CANDIDATES
-    "$ENV{ProgramFiles}/dotnet/packs/Microsoft.NETCore.App.Host.win-x64/*/runtimes/win-x64/native")
-list(SORT NETHOST_CANDIDATES COMPARE NATURAL)
-list(REVERSE NETHOST_CANDIDATES)
-list(GET NETHOST_CANDIDATES 0 NETHOST_DIR)
+set(NETHOST_DIR "")
+foreach(root IN ITEMS "$ENV{DOTNET_ROOT}" "$ENV{ProgramFiles}/dotnet")
+    if(root STREQUAL "")
+        continue()
+    endif()
+    file(GLOB NETHOST_CANDIDATES
+        "${root}/packs/Microsoft.NETCore.App.Host.win-x64/*/runtimes/win-x64/native")
+    if(NETHOST_CANDIDATES)
+        list(SORT NETHOST_CANDIDATES COMPARE NATURAL ORDER DESCENDING)
+        list(GET NETHOST_CANDIDATES 0 NETHOST_DIR)
+        break()
+    endif()
+endforeach()
 if (NETHOST_DIR)
     message(STATUS "CSharpHost: nethost 取自 ${NETHOST_DIR}")
     add_library(nethost SHARED IMPORTED GLOBAL)

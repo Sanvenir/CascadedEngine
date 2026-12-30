@@ -269,7 +269,14 @@ def find_vs_path() -> Path:
     raise FileNotFoundError("Visual Studio not found.")
 
 
-def _write_bat(cmd: str, log_file: str | None = None) -> Path:
+def _msvc_setup() -> list[str]:
+    if os.environ.get("CASCADED_USE_DEV_SHELL") == "1":
+        missing = [name for name in ("cl", "link", "rc", "cmake", "ninja") if not shutil.which(name)]
+        missing.extend(name for name in ("INCLUDE", "LIB") if not os.environ.get(name))
+        if missing:
+            raise RuntimeError("Incomplete MSVC environment: " + ", ".join(missing))
+        return ["@echo off"]
+
     vs = find_vs_path()
     v = vs / "VC" / "Auxiliary" / "Build" / "vcvars64.bat"
     ninja = (
@@ -311,6 +318,11 @@ def _write_bat(cmd: str, log_file: str | None = None) -> Path:
         # Also set CC/CXX as fallback
         lines.append(f'set "CC={msvc_bin}\\cl.exe"')
         lines.append(f'set "CXX={msvc_bin}\\cl.exe"')
+    return lines
+
+
+def _write_bat(cmd: str, log_file: str | None = None) -> Path:
+    lines = _msvc_setup()
     lines.append(f'{PROJECT_DIR.drive}')
     lines.append(f'cd /d "{PROJECT_DIR}"')
     if log_file:
@@ -1920,7 +1932,7 @@ def main() -> None:
     target = next((a for a in args if not a.startswith("--")), None)
 
     print("=== CascadedEngine Build Script (Python) ===")
-    print(f"  Visual Studio : {find_vs_path()}")
+    print("  Visual Studio :", "active developer shell" if os.environ.get("CASCADED_USE_DEV_SHELL") == "1" else find_vs_path())
     print(f"  Config        : {config} (preset {CONFIGS[config]})")
     print(f"  Build dir     : {BUILD_DIR}")
 
