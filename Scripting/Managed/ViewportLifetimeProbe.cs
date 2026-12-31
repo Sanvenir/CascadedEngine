@@ -24,6 +24,8 @@ internal static class ViewportLifetimeProbe
             return null;
         var graph = frame.Graph;
         var device = frame.Device;
+        if (frame.DeviceIdentity == null || ReferenceEquals(frame.DeviceIdentity, device))
+            throw new InvalidOperationException("Device identity must be an opaque, non-null key");
         var color = frame.Color;
         var nested = Pass.New(color, color, Attachment.Clear(GraphicsClearValue.ClearColor(0, 0, 0, 1)),
             Attachment.ClearDepthStencil());
@@ -32,6 +34,8 @@ internal static class ViewportLifetimeProbe
             // The native lease is still alive, and the host hasn't inspected
             // or submitted its graph yet. Only callback credentials have expired.
             MustReject(() => _ = frame.Graph);
+            MustReject(() => _ = frame.DeviceIdentity);
+            MustReject(() => _ = frame.ShaderGeneration);
             MustReject(() => graph.GetPassIndices());
             MustReject(() => device.WaitIdle());
             MustReject(() => Pass.New(color));

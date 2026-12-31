@@ -36,19 +36,132 @@ public sealed class RuntimeUiGpuRenderer : IDisposable
     {
         public Gfx.GPUBuffer VertexBuffer;
         public Gfx.GPUBuffer IndexBuffer;
+        public uint VertexCount;
         public uint IndexCount;
+        public byte[] Vertices;
+        public byte[] Indices;
         public void Dispose()
         {
+            Vertices = Indices = null;
             VertexBuffer?.Dispose();
             IndexBuffer?.Dispose();
         }
     }
 
+    private readonly record struct BatchKey(CachedGeometry Mesh, Gfx.GPUTexture Texture,
+        CachedUniformBuffer Slot, int Width, int Height, int X, int Y, int ClipWidth, int ClipHeight);
+
     private sealed class CachedUniformBuffer : IDisposable
     {
         public Gfx.GPUBuffer Buffer;
         public byte[] LastBytes;
+        public DrawCallBatch Batch;
+        public BatchKey Key;
+        public void ForgetBatch()
+        {
+            Batch = null;
+            Key = default;
+        }
         public void Dispose() => Buffer?.Dispose();
+    }
+
+    // At most 16 x (2048 x 32 + 4096 x 4) = 1.25 MiB of spare GPU payload.
+    // Remember tiny meshes (e.g. alternating hover/normal backgrounds) by exact
+    // contents. Include live meshes in the CPU budget, not just retired ones.
+    private const int MaxSpares = 16;
+    private const int MaxRememberedMeshBytes = 4096;
+    private const int MaxRememberedBytes = 256 * 1024;
+    private int rememberedBytes;
+    private readonly List<CachedGeometry> spares = new(MaxSpares);
+    // A tiny mesh may alternate between slots with different uniforms. Remember
+    // a bounded set of (mesh, slot, texture, clip) combinations, not just one
+    // batch per mesh. An entry never retains the borrowed frame attachment.
+    private readonly List<(BatchKey Key, DrawCallBatch Batch)> retiredBatches = new(MaxSpares);
+
+    private bool TryRestoreBatch(CachedUniformBuffer slot, BatchKey key)
+    {
+        DrawCallBatch restored = null;
+        for (int i = retiredBatches.Count - 1; i >= 0; --i)
+        {
+            if (retiredBatches[i].Key != key) continue;
+            restored = retiredBatches[i].Batch;
+            retiredBatches.RemoveAt(i);
+            break;
+        }
+        if (slot.Batch != null && slot.Key.Mesh.Vertices != null)
+        {
+            if (retiredBatches.Count == MaxSpares) retiredBatches.RemoveAt(0);
+            retiredBatches.Add((slot.Key, slot.Batch));
+        }
+        slot.Key = key;
+        slot.Batch = restored;
+        return restored != null;
+    }
+
+    private void ForgetBatches()
+    {
+        retiredBatches.Clear();
+        foreach (var slot in uniformSlots) slot.ForgetBatch();
+    }
+
+    private void Retire(CachedGeometry mesh)
+    {
+        if (mesh.VertexCount > 2048 || mesh.IndexCount > 4096)
+        {
+            mesh.Dispose();
+            return;
+        }
+        if (spares.Count == MaxSpares)
+        {
+            var oldest = spares[0];
+            spares.RemoveAt(0);
+            for (int i = retiredBatches.Count - 1; i >= 0; --i)
+                if (ReferenceEquals(retiredBatches[i].Key.Mesh, oldest)) retiredBatches.RemoveAt(i);
+            if (oldest.Vertices != null) rememberedBytes -= oldest.Vertices.Length + oldest.Indices.Length;
+            oldest.Dispose();
+        }
+        spares.Add(mesh);
+    }
+
+    private CachedGeometry Acquire(ViewportFrame frame, uint vertices, uint indices,
+        ReadOnlySpan<byte> vertexBytes, ReadOnlySpan<byte> indexBytes, out bool ready)
+    {
+        ready = false;
+        int oldest = -1, variants = 0;
+        for (int i = spares.Count - 1; i >= 0; --i)
+        {
+            var mesh = spares[i];
+            if (mesh.VertexCount != vertices || mesh.IndexCount != indices) continue;
+            if (mesh.Vertices == null || !vertexBytes.SequenceEqual(mesh.Vertices) || !indexBytes.SequenceEqual(mesh.Indices))
+            {
+                oldest = i;
+                if (mesh.Vertices != null) ++variants;
+                continue;
+            }
+            ready = true;
+            spares.RemoveAt(i);
+            return mesh;
+        }
+        // A short history lets normal, hover and pressed states of multiple
+        // labels coexist. Start overwriting through a tracked graph upload
+        // when one size already occupies half the pool, or the pool is full.
+        if (oldest >= 0 && (variants >= MaxSpares / 2 || spares[oldest].Vertices == null || spares.Count == MaxSpares))
+        {
+            var spare = spares[oldest];
+            spares.RemoveAt(oldest);
+            return spare;
+        }
+        var vb = frame.Device.CreateGPUBuffer(EBufferUsage.eVertexBuffer | EBufferUsage.eDataDst, vertices, 32u);
+        try
+        {
+            var ib = frame.Device.CreateGPUBuffer(EBufferUsage.eIndexBuffer | EBufferUsage.eDataDst, indices, sizeof(uint));
+            return new CachedGeometry { VertexBuffer = vb, IndexBuffer = ib, VertexCount = vertices, IndexCount = indices };
+        }
+        catch
+        {
+            vb.Dispose();
+            throw;
+        }
     }
 
     private readonly string shaderPath;
@@ -57,6 +170,11 @@ public sealed class RuntimeUiGpuRenderer : IDisposable
     private readonly List<CachedUniformBuffer> uniformSlots = new();
     private Gfx.GPUTexture whiteTexture;
     private RuntimeUiContext boundContext;
+    private object boundDevice;
+    private object resourceSession;
+    private long shaderGeneration;
+    private string boundParamType;
+    private readonly WeakReference<ViewportFrame> previousFrame = new(null);
     private bool disposed;
 
     private static readonly VertexInputsDescriptor UiVertexLayout = new()
@@ -101,35 +219,68 @@ public sealed class RuntimeUiGpuRenderer : IDisposable
         if (disposed || context.IsDisposed || frame.Width == 0 || frame.Height == 0)
             return true;
 
-        // If bound to a fresh RuntimeUiContext (e.g. Play -> Stop -> Play), evict prior session's GPU cache cleanly.
-        if (!ReferenceEquals(boundContext, context))
+        // A previous pass in the same graph has not been submitted yet. Give
+        // subsequent overlays fresh storage rather than overwriting its inputs.
+        if (!ReferenceEquals(boundContext, context) || !ReferenceEquals(boundDevice, frame.DeviceIdentity) ||
+            (previousFrame.TryGetTarget(out var previous) && ReferenceEquals(previous, frame)))
         {
             ResetSessionCache();
             boundContext = context;
+            boundDevice = frame.DeviceIdentity;
+            resourceSession = new object();
+        }
+        previousFrame.SetTarget(frame);
+        long generation = frame.ShaderGeneration;
+        if (shaderGeneration != generation)
+        {
+            ForgetBatches();
+            shaderGeneration = generation;
+            boundParamType = null;
         }
 
-        var root = frame.Device.FindShaderRootStructData(shaderPath);
-        if (root == null)
+        if (boundParamType == null)
         {
-            frame.Diagnostic = $"RuntimeUI shader '{shaderPath}' is not mounted.";
-            return false;
+            var root = frame.Device.FindShaderRootStructData(shaderPath);
+            if (root == null)
+            {
+                frame.Diagnostic = $"RuntimeUI shader '{shaderPath}' is not mounted.";
+                return false;
+            }
+            var blockRef = root.m_SubStructReferences?.FirstOrDefault(r => r.m_Name == ParamBlockName) ?? default;
+            if (string.IsNullOrEmpty(blockRef.m_StructTypeName))
+            {
+                frame.Diagnostic = $"RuntimeUI shader '{shaderPath}' missing parameter block '{ParamBlockName}'.";
+                return false;
+            }
+            boundParamType = blockRef.m_StructTypeName;
         }
-        var blockRef = root.m_SubStructReferences?.FirstOrDefault(r => r.m_Name == ParamBlockName) ?? default;
-        if (string.IsNullOrEmpty(blockRef.m_StructTypeName))
-        {
-            frame.Diagnostic = $"RuntimeUI shader '{shaderPath}' missing parameter block '{ParamBlockName}'.";
-            return false;
-        }
-        string structTypeName = blockRef.m_StructTypeName;
 
-        bool ok = true;
-        bool rendered = context.TryRenderNative(nativeFrame =>
+        bool recorded = false;
+        try
         {
+            recorded = context.TryRenderNative(resourceSession, Record);
+            return recorded;
+        }
+        finally
+        {
+            // Extraction consumes the native deltas even on failed/unknown
+            // submissions. Discard the entire cache and request a fresh stream.
+            if (!recorded) ResetSessionCache();
+        }
+
+        bool Record(NativeUiFrameData nativeFrame, bool replay)
+        {
+            if (replay) ReleaseResources();
+            // Batch snapshots only reference persistent GPU resources, never the borrowed frame target.
+            // A texture release can also affect inactive slots and retired batches.
+            if (nativeFrame.TexReleaseCount != 0 || nativeFrame.TexUploadCount != 0) ForgetBatches();
+            for (int i = (int)nativeFrame.DrawCmdCount; i < uniformSlots.Count; ++i)
+                uniformSlots[i].ForgetBatch();
             // 1. Release retired native geometries & textures first.
             for (uint i = 0; i < nativeFrame.GeomReleaseCount; ++i)
             {
                 uint gid = nativeFrame.GeomReleases[i];
-                if (geometries.Remove(gid, out var oldG)) oldG.Dispose();
+                if (geometries.Remove(gid, out var oldG)) Retire(oldG);
             }
             for (uint i = 0; i < nativeFrame.TexReleaseCount; ++i)
             {
@@ -141,9 +292,8 @@ public sealed class RuntimeUiGpuRenderer : IDisposable
             var newGeoms = new List<(uint Id, CachedGeometry Geom)>();
             var newTexs = new List<(uint Id, Gfx.GPUTexture Tex)>();
             Gfx.GPUTexture pendingWhite = null;
-            bool hasUploads = false;
-
-            using var upload = Gfx.GPUGraph.Create();
+            Gfx.GPUGraph upload = null;
+            Gfx.GPUGraph Upload() => upload ??= Gfx.GPUGraph.Create();
             try
             {
                 if (whiteTexture == null)
@@ -159,9 +309,8 @@ public sealed class RuntimeUiGpuRenderer : IDisposable
                         samples = EMultiSampleCount.e1,
                     }, ETextureAccessType.eTransferDst | ETextureAccessType.eSampled);
                     var whiteHandle = Gfx.ImageHandle.FromGPUTexture(pendingWhite);
-                    upload.ScheduleData(whiteHandle, new byte[] { 255, 255, 255, 255 }, 0, true);
+                    Upload().ScheduleData(whiteHandle, new byte[] { 255, 255, 255, 255 }, 0, true);
                     upload.Finalize(whiteHandle, ETextureAccessType.eSampled);
-                    hasUploads = true;
                 }
 
                 for (uint i = 0; i < nativeFrame.GeomUploadCount; ++i)
@@ -172,17 +321,23 @@ public sealed class RuntimeUiGpuRenderer : IDisposable
 
                     int vBytesLen = checked((int)(g.VertexCount * 32u));
                     int iBytesLen = checked((int)(g.IndexCount * sizeof(uint)));
-                    byte[] vBytes = new byte[vBytesLen];
-                    byte[] iBytes = new byte[iBytesLen];
-                    new ReadOnlySpan<byte>(g.Vertices, vBytesLen).CopyTo(vBytes);
-                    new ReadOnlySpan<byte>(g.Indices, iBytesLen).CopyTo(iBytes);
+                    var vertices = new ReadOnlySpan<byte>(g.Vertices, vBytesLen);
+                    var indices = new ReadOnlySpan<byte>(g.Indices, iBytesLen);
+                    var mesh = Acquire(frame, g.VertexCount, g.IndexCount, vertices, indices, out bool ready);
+                    newGeoms.Add((g.GeometryId, mesh));
+                    if (ready) continue;
 
-                    var vb = frame.Device.CreateGPUBuffer(EBufferUsage.eVertexBuffer | EBufferUsage.eDataDst, g.VertexCount, 32u);
-                    var ib = frame.Device.CreateGPUBuffer(EBufferUsage.eIndexBuffer | EBufferUsage.eDataDst, g.IndexCount, sizeof(uint));
-                    upload.ScheduleData(Gfx.BufferHandle.FromGPUBuffer(vb), vBytes, 0, true);
-                    upload.ScheduleData(Gfx.BufferHandle.FromGPUBuffer(ib), iBytes, 0, true);
-                    newGeoms.Add((g.GeometryId, new CachedGeometry { VertexBuffer = vb, IndexBuffer = ib, IndexCount = g.IndexCount }));
-                    hasUploads = true;
+                    byte[] vBytes = vertices.ToArray();
+                    byte[] iBytes = indices.ToArray();
+                    long size = (long)vBytesLen + iBytesLen;
+                    if (mesh.Vertices != null || (size <= MaxRememberedMeshBytes && size <= MaxRememberedBytes - rememberedBytes))
+                    {
+                        if (mesh.Vertices == null) rememberedBytes += (int)size;
+                        mesh.Vertices = vBytes;
+                        mesh.Indices = iBytes;
+                    }
+                    Upload().ScheduleData(Gfx.BufferHandle.FromGPUBuffer(mesh.VertexBuffer), vBytes, 0, true);
+                    upload.ScheduleData(Gfx.BufferHandle.FromGPUBuffer(mesh.IndexBuffer), iBytes, 0, true);
                 }
 
                 for (uint i = 0; i < nativeFrame.TexUploadCount; ++i)
@@ -203,11 +358,10 @@ public sealed class RuntimeUiGpuRenderer : IDisposable
                         mipLevels = 1,
                         samples = EMultiSampleCount.e1,
                     }, ETextureAccessType.eTransferDst | ETextureAccessType.eSampled);
-                    var imgHandle = Gfx.ImageHandle.FromGPUTexture(tex);
-                    upload.ScheduleData(imgHandle, pixels, 0, true);
-                    upload.Finalize(imgHandle, ETextureAccessType.eSampled);
                     newTexs.Add((t.TextureId, tex));
-                    hasUploads = true;
+                    var imgHandle = Gfx.ImageHandle.FromGPUTexture(tex);
+                    Upload().ScheduleData(imgHandle, pixels, 0, true);
+                    upload.Finalize(imgHandle, ETextureAccessType.eSampled);
                 }
 
                 // Stage per-draw uniforms (reusing buffers across frames, only uploading changed slots).
@@ -237,41 +391,34 @@ public sealed class RuntimeUiGpuRenderer : IDisposable
                         u.Col3 = new Vector4(0, 0, 0, 1);
                     }
 
-                    byte[] bytes = MemoryMarshal.AsBytes(MemoryMarshal.CreateReadOnlySpan(ref u, 1)).ToArray();
+                    var contents = MemoryMarshal.AsBytes(MemoryMarshal.CreateReadOnlySpan(ref u, 1));
                     while (uniformSlots.Count <= (int)i)
                     {
                         var buf = frame.Device.CreateGPUBuffer(EBufferUsage.eStructuredBuffer | EBufferUsage.eDataDst, 1, UiDrawUniform.Stride);
                         uniformSlots.Add(new CachedUniformBuffer { Buffer = buf });
                     }
                     var slot = uniformSlots[(int)i];
-                    if (slot.LastBytes == null || !bytes.AsSpan().SequenceEqual(slot.LastBytes))
+                    if (slot.LastBytes == null || !contents.SequenceEqual(slot.LastBytes))
                     {
-                        upload.ScheduleData(Gfx.BufferHandle.FromGPUBuffer(slot.Buffer), bytes, 0, true);
+                        var bytes = contents.ToArray();
+                        Upload().ScheduleData(Gfx.BufferHandle.FromGPUBuffer(slot.Buffer), bytes, 0, true);
                         uniformWrites.Add((slot, bytes));
-                        hasUploads = true;
                     }
                 }
 
-                if (hasUploads)
+                if (upload != null)
                 {
                     var outcome = frame.Device.ExecuteGraphWithResult(upload);
                     if (outcome.status != Gfx.GraphStatus.Success || outcome.error != Gfx.GraphError.None || outcome.submissions == 0)
                     {
                         frame.Diagnostic = $"RuntimeUI upload failed: {outcome.status}/{outcome.error}";
-                        ok = false;
-                        return;
+                        return false;
                     }
                     if (pendingWhite != null)
                     {
                         whiteTexture = pendingWhite;
                         pendingWhite = null;
                     }
-                    foreach (var (id, geom) in newGeoms)
-                    {
-                        if (geometries.TryGetValue(id, out var prev)) prev.Dispose();
-                        geometries[id] = geom;
-                    }
-                    newGeoms.Clear();
                     foreach (var (id, tex) in newTexs)
                     {
                         if (textures.TryGetValue(id, out var prev)) prev.Dispose();
@@ -281,15 +428,23 @@ public sealed class RuntimeUiGpuRenderer : IDisposable
                     foreach (var (slot, bytes) in uniformWrites)
                         slot.LastBytes = bytes;
                 }
+                // Even an all-hit frame remaps the native geometry IDs.
+                foreach (var (id, geom) in newGeoms)
+                {
+                    if (geometries.TryGetValue(id, out var prev)) Retire(prev);
+                    geometries[id] = geom;
+                }
+                newGeoms.Clear();
             }
             finally
             {
+                upload?.Dispose();
                 pendingWhite?.Dispose();
                 foreach (var (_, g) in newGeoms) g.Dispose();
                 foreach (var (_, t) in newTexs) t.Dispose();
             }
 
-            if (nativeFrame.DrawCmdCount == 0) return;
+            if (nativeFrame.DrawCmdCount == 0) return true;
 
             // 3. Record premultiplied-alpha overlay RenderPass preserving frame.Color.
             var uiStates = ScriptRenderGraph.CreatePipelineStates();
@@ -307,7 +462,8 @@ public sealed class RuntimeUiGpuRenderer : IDisposable
             blend.alphaBlendOp = EBlendOp.eAdd;
 
             var pass = RenderPass.New(frame.Color, AttachmentConfig.Create(EAttachmentLoadOp.eLoad, EAttachmentStoreOp.eStore))
-                .SetPipelineState(uiStates);
+                .SetPipelineState(uiStates)
+                .SetShaderInfo(new ShaderInfo { path = shaderPath });
 
             var structs = new List<Gfx.ShaderStruct>((int)nativeFrame.DrawCmdCount);
             int vpW = (int)frame.Width;
@@ -318,7 +474,10 @@ public sealed class RuntimeUiGpuRenderer : IDisposable
                 {
                     var cmd = nativeFrame.DrawCmds[i];
                     if (!geometries.TryGetValue(cmd.GeometryId, out var geom) || geom.IndexCount == 0)
+                    {
+                        uniformSlots[(int)i].ForgetBatch();
                         continue;
+                    }
 
                     var tex = (cmd.TextureId != 0 && textures.TryGetValue(cmd.TextureId, out var foundTex))
                         ? foundTex
@@ -329,9 +488,22 @@ public sealed class RuntimeUiGpuRenderer : IDisposable
                     int sy = cmd.ScissorEnabled != 0 ? Math.Clamp(cmd.ScissorY, 0, vpH) : 0;
                     int sw = cmd.ScissorEnabled != 0 ? Math.Clamp(cmd.ScissorW, 0, vpW - sx) : vpW;
                     int sh = cmd.ScissorEnabled != 0 ? Math.Clamp(cmd.ScissorH, 0, vpH - sy) : vpH;
-                    if (sw <= 0 || sh <= 0) continue;
+                    var slot = uniformSlots[(int)i];
+                    if (sw <= 0 || sh <= 0)
+                    {
+                        slot.ForgetBatch();
+                        continue;
+                    }
+                    // Translation and transforms live in the slot's mutable uniform buffer.
+                    // Use object identity: released numerical IDs may be reused.
+                    var key = new BatchKey(geom, tex, slot, vpW, vpH, sx, sy, sw, sh);
+                    if ((slot.Batch != null && slot.Key == key) || TryRestoreBatch(slot, key))
+                    {
+                        pass.Batch(slot.Batch);
+                        continue;
+                    }
 
-                    var param = frame.Device.CreateShaderStruct(structTypeName);
+                    var param = frame.Device.CreateShaderStruct(boundParamType);
                     structs.Add(param);
                     param.SetBuffer("drawData", Gfx.BufferHandle.FromGPUBuffer(uniformSlots[(int)i].Buffer), 0);
                     param.SetImage("uiTex", tex, 0u);
@@ -344,12 +516,11 @@ public sealed class RuntimeUiGpuRenderer : IDisposable
                         .Scissor(sx, sy, sw, sh)
                         .DrawIndexed(geom.IndexCount);
 
-                    pass.Batch(DrawCallBatch.New()
-                        .SetPipelineState(uiStates)
-                        .SetShaderInfo(new ShaderInfo { path = shaderPath })
+                    slot.Batch = DrawCallBatch.New()
                         .SetParam(ParamBlockName, param)
                         .VertexStream("vertices", UiVertexLayout)
-                        .DrawCall(call));
+                        .DrawCall(call);
+                    pass.Batch(slot.Batch);
                 }
 
                 frame.Graph.Rast(pass);
@@ -358,28 +529,39 @@ public sealed class RuntimeUiGpuRenderer : IDisposable
             {
                 foreach (var s in structs) s.Dispose();
             }
-        });
-
-        return rendered && ok;
+            return true;
+        }
     }
 
     public void ResetSessionCache()
     {
+        boundContext = null;
+        boundDevice = null;
+        boundParamType = null;
+        resourceSession = null;
+        ReleaseResources();
+    }
+
+    private void ReleaseResources()
+    {
+        retiredBatches.Clear();
         foreach (var g in geometries.Values) g.Dispose();
         geometries.Clear();
+        foreach (var spare in spares) spare.Dispose();
+        spares.Clear();
+        rememberedBytes = 0;
         foreach (var t in textures.Values) t.Dispose();
         textures.Clear();
         foreach (var u in uniformSlots) u.Dispose();
         uniformSlots.Clear();
+        whiteTexture?.Dispose();
+        whiteTexture = null;
     }
 
     public void Dispose()
     {
         if (disposed) return;
         disposed = true;
-        boundContext = null;
         ResetSessionCache();
-        whiteTexture?.Dispose();
-        whiteTexture = null;
     }
 }

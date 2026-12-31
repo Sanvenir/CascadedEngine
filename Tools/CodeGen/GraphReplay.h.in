@@ -17,11 +17,21 @@ namespace cacore::codegen::replay
         if (count) batch.ReserveDrawCalls(count > limit ? limit : static_cast<size_t>(count));
     }
 
+    // Per replay, not per graph or device. Vertex inputs contain only values and
+    // names, never binding tokens. Compare the entire validated descriptor block.
+    struct VertexLayoutCache
+    {
+        const uint8_t* bytes = nullptr;
+        uint64_t length = 0;
+        cacore::HashObj<VertexInputsDescriptor> layout;
+    };
+
     struct Reader
     {
         const uint8_t* data;
         uint64_t size;
         BindingHandleResolver resolver;
+        VertexLayoutCache* layouts = nullptr;
 
         template<class T> bool read(T& value)
         {
@@ -37,7 +47,7 @@ namespace cacore::codegen::replay
         {
             uint32_t bytes;
             if (!read(bytes) || bytes > size) return false;
-            child = {data, bytes, resolver};
+            child = {data, bytes, resolver, layouts};
             data += bytes;
             size -= bytes;
             return true;
@@ -64,6 +74,21 @@ namespace cacore::codegen::replay
             Reader part{};
             if (!block(part)) return 4u;
             return CodeGenBindingCodec<T>::Deserialize(value, part.data, part.size, resolver);
+        }
+
+        uint32_t vertexLayout(VertexLayoutCache& cache)
+        {
+            Reader part{};
+            if (!block(part)) return 4u;
+            if (cache.bytes && cache.length == part.size &&
+                std::memcmp(cache.bytes, part.data, static_cast<size_t>(part.size)) == 0) return 0u;
+            VertexInputsDescriptor value{};
+            if (auto code = CodeGenBindingCodec<VertexInputsDescriptor>::Deserialize(
+                    value, part.data, part.size, resolver)) return code;
+            cache.layout = cacore::HashObj<VertexInputsDescriptor>(value);
+            cache.bytes = part.data;
+            cache.length = part.size;
+            return 0u;
         }
 
         template<class T> std::shared_ptr<T> object(uint64_t handle, char const* type, char const* path)

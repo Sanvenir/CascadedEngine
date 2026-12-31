@@ -32,6 +32,25 @@
 #include "TestEmit.h"
 #include "EmitSample.codegen.h"
 
+namespace
+{
+    struct HashCopyProbe
+    {
+        int value;
+        unsigned* visits;
+    };
+}
+
+template<>
+struct cacore::codegen::custom_hash_trait<HashCopyProbe>
+{
+    static void hash(HashCopyProbe const& obj, auto& hasher)
+    {
+        if (obj.visits) ++*obj.visits;
+        hasher.hash(obj.value);
+    }
+};
+
 bool RunGeneratedHashTest()
 {
     using EmitSample = codegen_demo::EmitSample;
@@ -149,6 +168,32 @@ bool RunGeneratedHashTest()
     printLegacyHostHash("NameHash", cacore::NameHash("codegen-probe"));
     printLegacyHostHash("PathHash", cacore::PathHash("dir/codegen-probe.txt"));
     printLegacyHostHash("HashObj<int>", cacore::HashObj<int>(7));
+    {
+        // Both the fast key (==) and ordering key (<=>) must survive copying
+        // without revisiting the descriptor, including an uninitialized slot.
+        using Key = cacore::HashObj<HashCopyProbe>;
+        unsigned visits = 0;
+        const Key source{ HashCopyProbe{7, &visits} };
+        const unsigned built = visits;
+        const Key copied = source;
+        Key assigned;
+        assigned = source;
+        const Key empty;
+        const Key emptyCopy = empty;
+        auto same = [](Key const& a, Key const& b) {
+            return a.Valid() == b.Valid() && a.Get().value == b.Get().value && a == b && (a <=> b) == 0;
+        };
+        const bool valid = source.Valid() && same(source, copied) && same(source, assigned);
+        assigned.Reset();
+        const Key resetCopy = assigned;
+        const bool reset = !assigned.Valid() && same(assigned, resetCopy);
+        assigned = empty;
+        if (built == 0 || visits != built || !valid || !reset || !same(empty, emptyCopy) || !same(empty, assigned))
+        {
+            std::printf("HashObj copy failed (hash visits before=%u after=%u)\n", built, visits);
+            return false;
+        }
+    }
     if (!legacyMatchesFieldwise || !hashIgnoresPadding || !paddingDiffers || !fieldsEqual || !rawBytesDiffer)
     {
         std::puts("Generated hash dispatch FAILED (dispatch order / padding)");

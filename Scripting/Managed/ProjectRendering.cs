@@ -254,10 +254,21 @@ public sealed class ViewportFrame
     private GPUGraph graph;
     private ImageHandle color;
     private CRenderBackend device;
+    // A borrowed wrapper is new on every frame. Never let a cache key retain the owner
+    // or expose its native address. Device recreation must also invalidate equal addresses.
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<CRenderBackend, object> DeviceKeys = new();
+    private object deviceKey;
+    private static long shaderGeneration;
+    internal static void NotifyShaderReload() => Interlocked.Increment(ref shaderGeneration);
     internal bool Automatic => graph != null;
     public GPUGraph Graph => Live && Automatic ? graph : throw Rejected("Graph outside RegisterGraph callback");
     public ImageHandle Color => Live && Automatic ? color : throw Rejected("Color outside RegisterGraph callback");
     public CRenderBackend Device => Live && Automatic ? device : throw Rejected("Device outside RegisterGraph callback");
+    /// <summary>Opaque reference identity for device-local caches. Does not grant device access.</summary>
+    public object DeviceIdentity => Live && Automatic ? deviceKey : throw Rejected("DeviceIdentity outside RegisterGraph callback");
+    /// <summary>Cache invalidation epoch for successful project shader reloads, including same-name replacements.
+    /// May also advance for unrelated shaders. Compare for equality only.</summary>
+    public long ShaderGeneration => Live && Automatic ? Volatile.Read(ref shaderGeneration) : throw Rejected("ShaderGeneration outside RegisterGraph callback");
 
     internal InvalidOperationException Rejected(string reason)
     {
@@ -274,6 +285,7 @@ public sealed class ViewportFrame
         graph = owned.Borrow(CheckGraph);
         color = new ImageHandle(Target.Image.Kind, Target.Image.Handle, Target.Image.Name) { Access = CheckGraph };
         device = backend.Borrow(CheckDevice);
+        deviceKey = DeviceKeys.GetValue(backend, static _ => new object());
         device.CheckArgument = CheckDeviceArgument;
     }
 

@@ -55,7 +55,11 @@ internal sealed class ShaderReload : IDisposable
         try { publish(swap); }
         finally { Dispose(); }
     }
-    internal void Commit() => ShaderReloadCommit(batch);
+    internal void Commit()
+    {
+        ShaderReloadCommit(batch);
+        ViewportFrame.NotifyShaderReload();
+    }
     public void Dispose()
     {
         if (batch == IntPtr.Zero) return;

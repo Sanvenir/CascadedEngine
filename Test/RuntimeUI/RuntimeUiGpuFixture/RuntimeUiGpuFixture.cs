@@ -23,6 +23,8 @@ public sealed class RuntimeUiGpuFixtureScript : IGameScript, IProjectRendering
         private RuntimeUiDataModel model;
         private readonly RuntimeUiGpuRenderer renderer = new();
         private int renderCount;
+        private object deviceKey;
+        private long generation;
 
         private void EnsureUi(uint w, uint h)
         {
@@ -35,6 +37,7 @@ public sealed class RuntimeUiGpuFixtureScript : IGameScript, IProjectRendering
             ui.TryLoadDefaultSystemFonts();
             model = ui.CreateDataModel("fx")
                 .BindBool("clicked", false)
+                .BindBool("shifted", false)
                 .BindAction("toggle", _ => model.SetBool("clicked", !model.GetBool("clicked")))
                 .Seal();
 
@@ -52,6 +55,7 @@ public sealed class RuntimeUiGpuFixtureScript : IGameScript, IProjectRendering
                   #after-clip-magenta { position: absolute; left: 200px; top: 100px; width: 40px; height: 40px; background-color: #ff00ff; }
                   #toggle-btn { position: absolute; left: 125px; top: 100px; width: 40px; height: 40px; background-color: #00ffff; pointer-events: auto; }
                   #toggle-btn.on { background-color: #ff8800; }
+                  #toggle-btn.shifted { left: 255px; }
                   #cjk-label { position: absolute; left: 10px; top: 185px; width: 140px; height: 32px; color: #ffffff; font-size: 18px; }
                 </style>
                 </head>
@@ -61,7 +65,7 @@ public sealed class RuntimeUiGpuFixtureScript : IGameScript, IProjectRendering
                   <div id="alpha-white"></div>
                   <div id="clip-box"><div id="clip-inner"></div></div>
                   <div id="after-clip-magenta"></div>
-                  <button id="toggle-btn" data-class-on="clicked" data-event-click="toggle('btn')"></button>
+                  <button id="toggle-btn" data-class-on="clicked" data-class-shifted="shifted" data-event-click="toggle('btn')"></button>
                   <div id="cjk-label">中文UI</div>
                 </body>
                 </rml>
@@ -73,6 +77,14 @@ public sealed class RuntimeUiGpuFixtureScript : IGameScript, IProjectRendering
         {
             EnsureUi(frame.Width, frame.Height);
             ++renderCount;
+            if (renderCount == 1)
+            {
+                deviceKey = frame.DeviceIdentity;
+                generation = frame.ShaderGeneration;
+            }
+            if (deviceKey == null || !ReferenceEquals(frame.DeviceIdentity, deviceKey) ||
+                generation != frame.ShaderGeneration)
+                throw new InvalidOperationException("Cache identity changed without a reload");
 
             if (renderCount == 2)
             {
@@ -81,12 +93,26 @@ public sealed class RuntimeUiGpuFixtureScript : IGameScript, IProjectRendering
                 ui.SendMouseButton(0, true);
                 ui.SendMouseButton(0, false);
             }
+            if (renderCount == 3) model.SetBool("clicked", false);
+            if (renderCount == 4) renderer.ResetSessionCache();
+            if (renderCount == 5) model.SetBool("clicked", true);
+            if (renderCount == 6) model.SetBool("shifted", false);
             ui.Update(0.016);
 
             // Clear background to pure dark green (0, 166, 0, 255)
             var clear = AttachmentConfig.Clear(GraphicsClearValue.ClearColor(0.0f, 0.65f, 0.0f, 1.0f));
             frame.Graph.Rast(RenderPass.New(frame.Color, clear));
 
+            if (!renderer.RenderOverlay(frame, ui)) return false;
+            if (renderCount == 4 && (renderer.CachedGeometryCount == 0 || renderer.CachedTextureCount == 0))
+                throw new InvalidOperationException("Renderer reset did not restore retained geometry and glyphs");
+            if (renderCount != 5) return true;
+
+            // Two overlays in the same unsubmitted graph. The orange button in
+            // the first pass must survive a changed uniform and mesh in the next.
+            model.SetBool("clicked", false);
+            model.SetBool("shifted", true);
+            ui.Update(0);
             return renderer.RenderOverlay(frame, ui);
         }
 

@@ -93,6 +93,15 @@ void TestRetainedGeometryCachingAndScissorClamp(const std::filesystem::path& roo
     Require(f2.draw_cmd_count == f1.draw_cmd_count && f2.geom_upload_count == 0,
             "Static UI unexpectedly re-uploaded geometry on unchanged frame 2");
 
+    // A dropped upload or a new renderer must be able to rebuild from the retained context.
+    uint32_t firstGeometry = f2.draw_cmds[0].geometry_id;
+    ca_ui_frame_data_t replay{};
+    Require(ca_ui_invalidate_uploads(ctx) == 0 && ca_ui_render(ctx, &replay) == 0 &&
+            replay.draw_cmd_count == f2.draw_cmd_count && replay.draw_cmds[0].geometry_id == firstGeometry &&
+            replay.geom_upload_count == f1.geom_upload_count, "Failed to replay retained geometry");
+    Require(ca_ui_render(ctx, &replay) == 0 && replay.geom_upload_count == 0,
+            "Geometry replay must resume incremental uploads on the next frame");
+
     // Hit test: inside .box (pointer-events: auto) -> interactive = 1; empty body -> interactive = 0
     Require(ca_ui_mouse_move(ctx, 50, 40, 0) == 1 && ca_ui_is_pointer_over_interactive(ctx) == 1,
             "Pointer over interactive box must report interactive=1");
@@ -157,6 +166,10 @@ void TestMvvmEventsTwoWaySliderAndCjkFont(const std::filesystem::path& root) {
             if (f.draw_cmds[i].texture_id != 0) sawTexturedDraw = true;
         }
         Require(sawTexturedDraw, "Expected textured glyph draw command for Chinese text");
+        auto atlasCount = f.tex_upload_count;
+        Require(ca_ui_render(ctx, &f) == 0 && f.tex_upload_count == 0, "Static glyph atlas uploaded twice");
+        Require(ca_ui_invalidate_uploads(ctx) == 0 && ca_ui_render(ctx, &f) == 0 &&
+                f.tex_upload_count == atlasCount, "Failed to replay referenced glyph atlases");
     }
 
     // Click button at (60, 40) -> must queue CA_UI_EVENT_ACTION "resume" with arg "clicked_ok"

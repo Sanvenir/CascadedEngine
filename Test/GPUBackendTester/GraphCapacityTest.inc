@@ -29,6 +29,64 @@ namespace graph_fixture
             "late handle failure changed the graph or retained an uncommitted attachment");
     }
 
+    void CheckReplayLayouts()
+    {
+        // Three GPR2 batches with the same stream name. A and B differ only in
+        // the final attribute index. The third batch repeats B byte for byte.
+        using Codec = cacore::codegen::CodeGenBindingCodec<VertexInputsDescriptor>;
+        std::vector<uint8_t> wire, descriptor;
+        auto put = [&](uint32_t v) { Codec::WriteValue(wire, v); };
+        auto layout = Layout(false);
+        Codec::Serialize(layout, descriptor);
+        const auto bytes = static_cast<uint32_t>(descriptor.size());
+        put(0x32525047u); put(3520593689u); put(24u + 3u * (28u + bytes));
+        put(374812188u); put(0u); put(0u); put(0u); put(4u); put(0x74736574u);
+        for (uint32_t index : {0u, 1u, 1u})
+        {
+            layout.attributes.front().sematicIndex = index;
+            Codec::Serialize(layout, descriptor);
+            Require(descriptor.size() == bytes, "unequal descriptor lengths in layout probe");
+            put(1482369461u); put(20u + bytes); put(2954184050u);
+            put(3625139221u); put(4u); put(0x74736574u); put(bytes);
+            wire.insert(wire.end(), descriptor.begin(), descriptor.end());
+        }
+
+        GPUGraph graph;
+        auto replay = [&](int32_t error, size_t count) {
+            graphics_backend__GPUGraph__Rast(&graph, wire.data(), wire.size());
+            Require(graphics_backend__GPUGraph__LastErrorCode(&graph) == error &&
+                graph.GetRenderPasses().size() == count && graph.GetGraphStages().size() == count &&
+                graph.GetPassIndices().size() == count, "layout replay error or partial append");
+        };
+        replay(0, 1);
+        auto const layoutHash = wire.size() - bytes + sizeof(uint32_t) + sizeof(uint64_t);
+        wire[layoutHash] ^= 1u;
+        replay(graphics_backend__GPUGraph_ERROR_BAD_BLOCK_LAYOUT, 1);
+        wire[layoutHash] ^= 1u;
+        replay(0, 2);
+        // A layout hit must not authorize the following null SetParam token.
+        const auto lastBatchSize = wire.size() - bytes - 24u;
+        put(2504875862u); put(4u); put(0x74736574u); put(0u); put(0u);
+        const uint32_t rootBytes = static_cast<uint32_t>(wire.size() - 12u);
+        const uint32_t batchBytes = 20u + bytes + 20u;
+        std::memcpy(wire.data() + 8u, &rootBytes, sizeof(rootBytes));
+        std::memcpy(wire.data() + lastBatchSize, &batchBytes, sizeof(batchBytes));
+        replay(graphics_backend__GPUGraph_ERROR_BAD_OBJECT_HANDLE, 2);
+        std::fill(wire.begin(), wire.end(), 0);
+        for (auto const& pass : graph.GetRenderPasses())
+        {
+            auto const& batches = pass.GetDrawCallBatches();
+            Require(batches.size() == 3, "layout batch count");
+            for (size_t i = 0; i < batches.size(); ++i)
+            {
+                auto const& key = batches[i].m_VertexInputDescs.at(CANAME("test"));
+                layout.attributes.front().sematicIndex = i == 0 ? 0u : 1u;
+                Require(key.Valid() && key.Get().attributes == layout.attributes &&
+                    key == cacore::HashObj<VertexInputsDescriptor>(layout), "aliased replay layout or key");
+            }
+        }
+    }
+
     // Exercise the actual generated ABI with a local graph and named resources only.
     // The valid blocks are positive controls for every corruption below.
     void CheckGraphCapacity()
@@ -132,6 +190,7 @@ namespace graph_fixture
         bad[23] = UINT32_MAX;
         submit(bad, false, "unknown command inside last draw");
         submit(replay, true, "GPR2 recovery failed");
+        CheckReplayLayouts();
         std::cout << "[graph-fixture] verified capacity and atomic rejection" << std::endl;
     }
 }

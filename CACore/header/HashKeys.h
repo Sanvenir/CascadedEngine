@@ -66,24 +66,19 @@ namespace cacore
         {
 			UpdateHash();
 		}
+        // Copies preserve both cached keys, even for an invalid default object.
+        // Keep the non-trivial copy operations so hash dispatch traits stay unchanged.
         HashObj(HashObj const& hashObj) : m_Object(hashObj.m_Object)
             , m_HashValue(hashObj.m_HashValue)
+            , m_SHA256HashValue(hashObj.m_SHA256HashValue)
             , m_HashValid(hashObj.m_HashValid)
-        {
-            if constexpr (CompareMode == EHashObjCompareMode::SHA256)
-            {
-                m_SHA256HashValue = hash<ObjType, cahash::sha256_hash>{}(m_Object);
-            }
-        }
+        {}
         constexpr HashObj& operator=(HashObj const& other)
         {
             m_Object = other.m_Object;
             m_HashValue = other.m_HashValue;
+            m_SHA256HashValue = other.m_SHA256HashValue;
             m_HashValid = other.m_HashValid;
-            if constexpr (CompareMode == EHashObjCompareMode::SHA256)
-            {
-                m_SHA256HashValue = hash<ObjType, cahash::sha256_hash>{}(m_Object);
-            }
             return *this;
         }
         constexpr ObjType const& Get() const noexcept

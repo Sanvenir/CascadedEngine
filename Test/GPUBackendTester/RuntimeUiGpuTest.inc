@@ -84,6 +84,20 @@ void TestRuntimeUiGpu(TestContext& ctx)
 	auto f2 = captureFrame(2, "clicked");
 	checkRgba(f2, 145, 120, 225, 255, 110, 175, 0, 25, "button_clicked_orange");
 
-	CA_LOG("TestRuntimeUiGpu PASSED ({}): top-left/bottom-right upright, premul-alpha, scissor+post-scissor recovery, CJK glyphs ({} px), click state transition OK",
+	// Revisit a released button geometry, rebuild the GPU cache, then move the
+	// button in a second overlay without changing the already-recorded pass.
+	auto f3 = captureFrame(3, "restored");
+	auto f4 = captureFrame(4, "rebuilt");
+	if (f3 != f1 || f4 != f1)
+		throw std::runtime_error("TestRuntimeUiGpu: content reuse or cache reset changed the initial pixels");
+	auto f5 = captureFrame(5, "two-overlays");
+	checkRgba(f5, 145, 120, 225, 255, 110, 175, 0, 25, "first_overlay_kept_orange_button");
+	checkRgba(f5, 275, 120, 0, 25, 225, 255, 225, 255, "second_overlay_shifted_cyan_button");
+	checkRgba(f5, 130, 40, 175, 210, 210, 255, 175, 210, "two_alpha_layers");
+	auto f6 = captureFrame(6, "single-overlay");
+	if (f6 != f1)
+		throw std::runtime_error("TestRuntimeUiGpu: stale pixels after returning to one overlay");
+
+	CA_LOG("TestRuntimeUiGpu PASSED ({}): top-left/bottom-right upright, premul-alpha, scissor+post-scissor recovery, CJK glyphs ({} px), click, cache rebuild and repeated overlay OK",
 		ctx.backendName.c_str(), glyphBrightPixels);
 }

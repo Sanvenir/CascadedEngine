@@ -1402,6 +1402,22 @@ CA_UI_API void ca_ui_update(ca_ui_context_t* ctx, double delta_seconds) {
     } catch (...) {}
 }
 
+CA_UI_API int32_t ca_ui_invalidate_uploads(ca_ui_context_t* ctx) {
+    using namespace cascaded::runtimeui;
+    if (!ctx || !ctx->rmlContext) return 1;
+    try {
+        std::lock_guard<std::mutex> lk(g_RmlMutex);
+        for (auto& [id, rec] : ctx->geometries) {
+            if (rec) rec->needsUpload = true;
+        }
+        // RenderGeometry will export each referenced global atlas on its first use again.
+        ctx->uploadedTextures.clear();
+        return 0;
+    } catch (...) {
+        return 2;
+    }
+}
+
 CA_UI_API int32_t ca_ui_render(ca_ui_context_t* ctx, ca_ui_frame_data_t* out_frame) {
     using namespace cascaded::runtimeui;
     if (!ctx || !ctx->rmlContext || !out_frame) return 1;

@@ -159,7 +159,10 @@ def parameter(arg, index, enums):
         decl = f'{surface} {local}{{}};'
         get = f'if (auto code = r.descriptor({local})) return code;'
         if surface == 'VertexInputsDescriptor':
-            expr = f'cacore::HashObj<VertexInputsDescriptor>({local})'
+            # Standalone child decoders can be called without a parent replay.
+            decl = f'VertexLayoutCache fallback{index}; auto& {local} = r.layouts ? *r.layouts : fallback{index};'
+            get = f'if (auto code = r.vertexLayout({local})) return code;'
+            expr = f'{local}.layout'
     elif surface == 'string':
         decl = f'castl::string {local};'
         get = f'if (!r.text({local})) return 4u;'
@@ -341,6 +344,8 @@ def generate(directory: Path):
             finally {{ GC.KeepAlive(record); }}
             return graph;
         }}''')
+            layouts = ('replay::VertexLayoutCache layouts; body.layouts = &layouts;'
+                       if owner == 'RenderPass' else '')
             roots.append(f'''    inline uint32_t DecodeGraphRecord({qualified(owner)}& result, const uint8_t* data,
                                       uint64_t size, BindingHandleResolver resolver)
     {{
@@ -352,6 +357,7 @@ def generate(directory: Path):
         if (!reader.read(type) || type != {root}u) return 2u;
         replay::Reader body{{}};
         if (!reader.block(body) || reader.size) return 4u;
+        {layouts}
         return replay::decode(body, result);
     }}''')
         classes.append(f'''    public sealed class {owner}

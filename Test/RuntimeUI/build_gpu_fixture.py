@@ -26,6 +26,8 @@ def main() -> int:
 
     ui_dll = repo / "out" / "runtimeui" / "Release" / "CascadedRuntimeUiNative.dll"
     if not ui_dll.is_file():
+        ui_dll = repo / "out" / "runtimeui" / "CascadedRuntimeUiNative.dll"
+    if not ui_dll.is_file():
         raise SystemExit(f"Missing {ui_dll}; build Packages/RuntimeUI first.")
 
     out_dir = Path(args.output).resolve()

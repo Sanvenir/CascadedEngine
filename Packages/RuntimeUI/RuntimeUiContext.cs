@@ -756,16 +756,31 @@ public sealed class RuntimeUiContext : IDisposable
         }
     }
 
-    internal unsafe bool TryRenderNative(Action<NativeUiFrameData> consumer)
+    // A token, never the renderer itself. Each native render consumes the incremental stream.
+    private object lastResourceSession;
+
+    internal unsafe bool TryRenderNative(object session, Func<NativeUiFrameData, bool, bool> consumer)
     {
         lock (gate)
         {
             if (disposed || handle == 0) return false;
+            bool replay = lastResourceSession != null && !ReferenceEquals(lastResourceSession, session);
+            if (replay)
+            {
+                try
+                {
+                    if (RuntimeUiNative.ca_ui_invalidate_uploads(handle) != 0) return false;
+                }
+                catch (EntryPointNotFoundException)
+                {
+                    RecordDiagnostic("RuntimeUI recovery requires a matching native package or a new UI context.");
+                    return false;
+                }
+            }
+            lastResourceSession = session;
             int rc = RuntimeUiNative.ca_ui_render(handle, out var frameData);
             DrainNativeDiagnosticsLocked();
-            if (rc != 0) return false;
-            consumer(frameData);
-            return true;
+            return rc == 0 && consumer(frameData, replay);
         }
     }
 

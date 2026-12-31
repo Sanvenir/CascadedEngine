@@ -311,6 +311,9 @@ internal static unsafe class RuntimeUiNative
     internal static extern void ca_ui_update(nint ctx, double deltaSeconds);
 
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int ca_ui_invalidate_uploads(nint ctx);
+
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
     internal static extern int ca_ui_render(nint ctx, out NativeUiFrameData outFrame);
 
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]

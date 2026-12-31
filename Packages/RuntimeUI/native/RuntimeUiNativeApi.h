@@ -189,6 +189,9 @@ CA_UI_API int32_t ca_ui_text_input(ca_ui_context_t* ctx, uint32_t unicode_codepo
 
 // Frame tick, render command extraction, event polling, diagnostics & stats
 CA_UI_API void ca_ui_update(ca_ui_context_t* ctx, double delta_seconds);
+// Request a fresh resource stream for a new or invalidated GPU cache.
+// Keeps retained document, model, focus and compiled geometry IDs intact.
+CA_UI_API int32_t ca_ui_invalidate_uploads(ca_ui_context_t* ctx);
 CA_UI_API int32_t ca_ui_render(ca_ui_context_t* ctx, ca_ui_frame_data_t* out_frame);
 CA_UI_API uint32_t ca_ui_poll_events(ca_ui_context_t* ctx, ca_ui_event_t* out_events, uint32_t max_events);
 CA_UI_API int32_t ca_ui_is_pointer_over_interactive(ca_ui_context_t* ctx);
