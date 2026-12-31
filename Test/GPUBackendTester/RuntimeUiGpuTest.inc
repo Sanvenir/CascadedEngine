@@ -98,6 +98,21 @@ void TestRuntimeUiGpu(TestContext& ctx)
 	if (f6 != f1)
 		throw std::runtime_error("TestRuntimeUiGpu: stale pixels after returning to one overlay");
 
-	CA_LOG("TestRuntimeUiGpu PASSED ({}): top-left/bottom-right upright, premul-alpha, scissor+post-scissor recovery, CJK glyphs ({} px), click, cache rebuild and repeated overlay OK",
+	// Frame 7: RenderToTarget onto offscreen texture (clearTransparent: true) then composited over green background
+	auto f7 = captureFrame(7, "offscreen");
+	checkRgba(f7, 160, 210, 0, 20, 145, 190, 0, 20, "offscreen_bg_green");
+	checkRgba(f7, 40, 40, 225, 255, 0, 25, 0, 25, "offscreen_top_left_red");
+	checkRgba(f7, 280, 200, 0, 25, 0, 25, 225, 255, "offscreen_bottom_right_blue");
+	checkRgba(f7, 145, 120, 225, 255, 110, 175, 0, 25, "offscreen_button_orange");
+	checkRgba(f7, 40, 130, 225, 255, 225, 255, 0, 25, "offscreen_scissor_yellow");
+	checkRgba(f7, 95, 130, 0, 20, 145, 190, 0, 20, "offscreen_outside_scissor_green");
+
+	// Frame 8: document hidden (DrawCmdCount == 0) -> RenderToTarget(clearTransparent: true) MUST clear stale Frame 7 pixels
+	auto f8 = captureFrame(8, "offscreen_empty_clear");
+	checkRgba(f8, 40, 40, 0, 20, 145, 190, 0, 20, "empty_clear_top_left_green");
+	checkRgba(f8, 145, 120, 0, 20, 145, 190, 0, 20, "empty_clear_button_green");
+	checkRgba(f8, 280, 200, 0, 20, 145, 190, 0, 20, "empty_clear_bottom_right_green");
+
+	CA_LOG("TestRuntimeUiGpu PASSED ({}): top-left/bottom-right upright, premul-alpha, scissor+post-scissor recovery, CJK glyphs ({} px), click, cache rebuild and repeated overlay, offscreen & empty clear OK",
 		ctx.backendName.c_str(), glyphBrightPixels);
 }
