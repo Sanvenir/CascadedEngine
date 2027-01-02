@@ -1,5 +1,6 @@
 #include "AudioNativeApi.h"
 #include "AudioDsp.h"
+#include "AudioRoom.h"
 #include "CaauFormat.h"
 #include "miniaudio.h"
 
@@ -128,7 +129,9 @@ enum class CmdKind : uint8_t {
     SetVoiceGainPitch = 6,
     SetBusParams = 7,
     SetDucking = 8,
-    UnloadClip = 9
+    UnloadClip = 9,
+    SetRoom = 10,
+    SetVoicePan = 11
 };
 
 struct MixerCommand {
@@ -148,6 +151,8 @@ struct MixerCommand {
     float f5 = 0.0f;
     float f6 = 0.0f;
     float f7 = 0.0f;
+    BusRoom* room = nullptr;
+    ca_audio_room_mix_t roomMix{};
 };
 
 enum class ClipState : uint32_t {
@@ -196,6 +201,8 @@ struct VoiceSlot {
     bool stopping = false;
     bool loop = false;
     bool spatial = false;
+    bool panned = false;
+    float pan = 0;
     bool allowVirtualize = true;
     uint32_t handle = 0;
     uint32_t clipSlot = 0;
@@ -216,13 +223,15 @@ struct VoiceSlot {
     SmoothedFloat voiceGain;
     SmoothedFloat panGainL;
     SmoothedFloat panGainR;
-    StereoBiquad occlusionFilter;
+    OcclusionFilter occlusionFilter;
 };
 
 struct VirtualVoiceSlot {
     bool active = false;
     bool loop = false;
     bool spatial = false;
+    bool panned = false;
+    float pan = 0;
     uint32_t handle = 0;
     uint32_t clipSlot = 0;
     int32_t bus = CA_AUDIO_BUS_SFX;
@@ -239,6 +248,7 @@ struct VirtualVoiceSlot {
 };
 
 struct BusState {
+    BusRoom* room = nullptr;
     float targetGain = 1.0f;
     bool mute = false;
     bool solo = false;
@@ -284,6 +294,9 @@ struct ca_audio_engine {
     // Preallocated voice pools & DSP state (RT thread owned)
     std::array<cascaded::audio::VoiceSlot, cascaded::audio::kMaxPhysicalVoices> voices;
     std::array<cascaded::audio::VirtualVoiceSlot, cascaded::audio::kMaxVirtualVoices> virtualVoices;
+    // Control-thread ownership. The command queue publishes stable addresses
+    // to the render thread. Destruction happens after the device stops.
+    std::array<std::unique_ptr<cascaded::audio::BusRoom>, CA_AUDIO_BUS_COUNT> rooms;
     std::array<cascaded::audio::BusState, CA_AUDIO_BUS_COUNT> buses;
     cascaded::audio::FreeverbStereo reverb;
     cascaded::audio::StereoPannerSpatializer defaultSpatializer;
@@ -590,6 +603,8 @@ struct ca_audio_engine {
                 vv.active = true;
                 vv.loop = v.loop;
                 vv.spatial = v.spatial;
+                vv.panned = v.panned;
+                vv.pan = v.pan;
                 vv.handle = v.handle;
                 vv.clipSlot = v.clipSlot;
                 vv.bus = v.bus;
@@ -653,6 +668,7 @@ struct ca_audio_engine {
                 }
                 float gain = std::max(0.0f, SanitizeFinite(cmd.f0, 1.0f));
                 float pitch = std::clamp(SanitizeFinite(cmd.f1, 1.0f), 0.1f, 4.0f);
+                float send = static_cast<float>((cmd.i2 >> 8) & 0xFF) / 255.0f;
                 bool spatial = (cmd.i2 & 2) != 0;
                 bool loop = (cmd.i2 & 1) != 0;
                 bool allowVirt = (cmd.i2 & 4) != 0;
@@ -668,6 +684,7 @@ struct ca_audio_engine {
                                 vv.active = true;
                                 vv.loop = loop;
                                 vv.spatial = true;
+                                vv.panned = false;
                                 vv.handle = cmd.handle;
                                 vv.clipSlot = cmd.clipSlot;
                                 vv.bus = std::clamp(cmd.i0, static_cast<int32_t>(CA_AUDIO_BUS_BGM), static_cast<int32_t>(CA_AUDIO_BUS_VOICE));
@@ -679,7 +696,7 @@ struct ca_audio_engine {
                                 vv.posX = cmd.f2; vv.posY = cmd.f3; vv.posZ = cmd.f4;
                                 vv.minDistance = cmd.f5; vv.maxDistance = cmd.f6;
                                 vv.occlusion = cmd.f7;
-                                vv.reverbSend = 0.0f;
+                                vv.reverbSend = send;
                                 return;
                             }
                         }
@@ -697,6 +714,7 @@ struct ca_audio_engine {
                 v.stopping = false;
                 v.loop = loop;
                 v.spatial = spatial;
+                v.panned = false;
                 v.allowVirtualize = allowVirt;
                 v.handle = cmd.handle;
                 v.clipSlot = cmd.clipSlot;
@@ -711,7 +729,7 @@ struct ca_audio_engine {
                 v.minDistance = std::max(0.05f, SanitizeFinite(cmd.f5, 1.0f));
                 v.maxDistance = std::max(v.minDistance + 0.05f, SanitizeFinite(cmd.f6, 50.0f));
                 v.occlusion = std::clamp(SanitizeFinite(cmd.f7, 0.0f), 0.0f, 1.0f);
-                v.reverbSend = std::clamp(static_cast<float>((cmd.i2 >> 8) & 0xFF) / 255.0f, 0.0f, 1.0f);
+                v.reverbSend = send;
                 v.lastStreamL = 0.0f;
                 v.lastStreamR = 0.0f;
 
@@ -798,6 +816,23 @@ struct ca_audio_engine {
                 }
                 break;
             }
+            case CmdKind::SetVoicePan: {
+                auto set = [&cmd](auto& v) {
+                    if (!v.active || v.handle != cmd.handle || v.spatial) return;
+                    v.panned = true;
+                    v.pan = std::clamp(SanitizeFinite(cmd.f0), -1.0f, 1.0f);
+                    v.occlusion = std::clamp(SanitizeFinite(cmd.f1), 0.0f, 1.0f);
+                };
+                for (uint32_t i = 0; i < maxVoices; ++i) set(voices[i]);
+                for (uint32_t i = 0; i < maxVirtualVoices; ++i) set(virtualVoices[i]);
+                break;
+            }
+            case CmdKind::SetRoom: {
+                auto& b = buses[cmd.i0];
+                b.room = cmd.room;
+                b.room->Select(cmd.roomMix, cmd.i1 != 0, b.mute ? 0 : b.targetGain, b.smoothGain);
+                break;
+            }
             case CmdKind::SetBusParams: {
                 if (cmd.i0 >= 0 && cmd.i0 < CA_AUDIO_BUS_COUNT) {
                     auto& b = buses[cmd.i0];
@@ -826,18 +861,13 @@ struct ca_audio_engine {
         }
     }
 
-    void UpdateVirtualVoicesRt(uint32_t blockFrames, const ca_audio_listener_t& listener) noexcept {
-        using namespace cascaded::audio;
-        // Advance virtual voice cursors (zero DSP/mixing cost) and promote if audible and slot available.
+    // Promote at the start of the block. Advance only the voices still
+    // virtual after spatialization (including voices demoted this block).
+    void AdvanceVirtualVoicesRt(uint32_t blockFrames) noexcept {
         for (uint32_t i = 0; i < maxVirtualVoices; ++i) {
             auto& vv = virtualVoices[i];
             if (!vv.active) continue;
             const auto& clip = clips[vv.clipSlot];
-            if (clip.state.load(std::memory_order_acquire) != static_cast<uint32_t>(ClipState::Ready) || clip.totalFrames == 0) {
-                vv.active = false;
-                continue;
-            }
-
             if (!paused || !pauseGain.IsSettled()) {
                 double rateRatio = static_cast<double>(clip.sampleRate) / static_cast<double>(sampleRate);
                 vv.cursorFrames += static_cast<double>(blockFrames) * static_cast<double>(vv.pitch) * rateRatio;
@@ -852,12 +882,27 @@ struct ca_audio_engine {
                     }
                 }
             }
+        }
+    }
+
+    void PromoteVirtualVoicesRt(const ca_audio_listener_t& listener) noexcept {
+        using namespace cascaded::audio;
+        for (uint32_t i = 0; i < maxVirtualVoices; ++i) {
+            auto& vv = virtualVoices[i];
+            if (!vv.active) continue;
+            const auto& clip = clips[vv.clipSlot];
+            if (clip.state.load(std::memory_order_acquire) != static_cast<uint32_t>(ClipState::Ready) || clip.totalFrames == 0) {
+                vv.active = false;
+                continue;
+            }
 
             SpatialOutput sp{};
             bool audible = true;
             if (vv.spatial) {
                 sp = spatializer->Evaluate(listener, vv.posX, vv.posY, vv.posZ, vv.minDistance, vv.maxDistance, vv.attenuation, vv.occlusion);
                 audible = !sp.beyondMaxDistance;
+            } else if (vv.panned) {
+                sp = EqualPowerPan(vv.pan, vv.occlusion);
             }
             if (audible) {
                 // Check if any physical voice slot is free.
@@ -868,6 +913,8 @@ struct ca_audio_engine {
                         v.stopping = false;
                         v.loop = vv.loop;
                         v.spatial = vv.spatial;
+                        v.panned = vv.panned;
+                        v.pan = vv.pan;
                         v.allowVirtualize = true;
                         v.handle = vv.handle;
                         v.clipSlot = vv.clipSlot;
@@ -885,8 +932,8 @@ struct ca_audio_engine {
                         v.reverbSend = vv.reverbSend;
                         v.voiceGain.Snap(0.0f);
                         v.voiceGain.SetTarget(vv.baseGain, rampSamples);
-                        v.panGainL.Snap(vv.spatial ? sp.leftGain : 1.0f);
-                        v.panGainR.Snap(vv.spatial ? sp.rightGain : 1.0f);
+                        v.panGainL.Snap(sp.leftGain);
+                        v.panGainR.Snap(sp.rightGain);
                         v.occlusionFilter.ResetState();
                         vv.active = false;
                         break;
@@ -942,7 +989,7 @@ struct ca_audio_engine {
             return;
         }
 
-        UpdateVirtualVoicesRt(frames, listener);
+        PromoteVirtualVoicesRt(listener);
 
         // Mix active physical voices into their target sub-buses + Reverb send bus.
         for (uint32_t i = 0; i < maxVoices; ++i) {
@@ -955,17 +1002,18 @@ struct ca_audio_engine {
             }
 
             // Spatialization update
-            if (v.spatial) {
-                SpatialOutput sp = spatializer->Evaluate(
-                    listener, v.posX, v.posY, v.posZ, v.minDistance, v.maxDistance, v.attenuation, v.occlusion);
+            if (v.spatial || v.panned) {
+                SpatialOutput sp = v.spatial ? spatializer->Evaluate(
+                    listener, v.posX, v.posY, v.posZ, v.minDistance, v.maxDistance, v.attenuation, v.occlusion)
+                    : EqualPowerPan(v.pan, v.occlusion);
                 if (sp.beyondMaxDistance && !v.stopping && v.allowVirtualize && v.streamSlot < 0) {
                     if (DemoteToVirtual(v)) {
                         ReleaseVoice(v);
                         continue;
                     }
                 }
-                v.panGainL.SetTarget(sp.leftGain, rampSamples);
-                v.panGainR.SetTarget(sp.rightGain, rampSamples);
+                if (v.panGainL.target != sp.leftGain) v.panGainL.SetTarget(sp.leftGain, rampSamples);
+                if (v.panGainR.target != sp.rightGain) v.panGainR.SetTarget(sp.rightGain, rampSamples);
                 if (v.occlusion > 0.001f) {
                     v.occlusionFilter.Configure(CA_AUDIO_FILTER_LOWPASS, sp.lowpassCutoffHz, static_cast<float>(sampleRate));
                 } else {
@@ -988,7 +1036,9 @@ struct ca_audio_engine {
             float* revR = busR[CA_AUDIO_BUS_REVERB_RETURN].data();
             // Post-fader / mute / solo-respecting reverb send: muted or non-soloed buses send 0 wet signal.
             float busPostFactor = buses[v.bus].smoothGain.current;
-            float revSend = std::max(v.reverbSend, buses[v.bus].reverbSend) * busPostFactor;
+            const auto* room = buses[v.bus].room;
+            float revSend = room && room->Exclusive() ? 0.0f
+                : std::max(v.reverbSend, buses[v.bus].reverbSend) * busPostFactor;
 
             if (v.streamSlot >= 0) {
                 // Streaming voice: consume stereo float32 from lock-free ring buffer.
@@ -1085,6 +1135,8 @@ struct ca_audio_engine {
             }
         }
 
+        AdvanceVirtualVoicesRt(frames);
+
         // Process ReverbReturn bus
         reverb.ProcessBlock(busL[CA_AUDIO_BUS_REVERB_RETURN].data(), busR[CA_AUDIO_BUS_REVERB_RETURN].data(), frames);
 
@@ -1096,6 +1148,7 @@ struct ca_audio_engine {
                 float l = busL[b][n];
                 float r = busR[b][n];
                 bus.filter.ProcessSample(l, r);
+                if (bus.room) bus.room->Process(l, r, bus.smoothGain);
                 float g = bus.smoothGain.Next();
                 l *= g;
                 r *= g;
@@ -1728,6 +1781,49 @@ CA_AUDIO_API void ca_audio_set_voice_transform(
     cmd.f2 = pos_z;
     cmd.f3 = occlusion;
     engine->PushCommand(cmd);
+}
+
+CA_AUDIO_API void ca_audio_set_voice_pan(ca_audio_engine_t* engine, uint32_t voice_handle,
+    float pan, float occlusion) {
+    if (!engine || voice_handle == 0) return;
+    cascaded::audio::MixerCommand cmd{};
+    cmd.kind = cascaded::audio::CmdKind::SetVoicePan;
+    cmd.handle = voice_handle;
+    cmd.f0 = pan;
+    cmd.f1 = occlusion;
+    engine->PushCommand(cmd);
+}
+
+CA_AUDIO_API int32_t ca_audio_room_version(void) { return 1; }
+
+CA_AUDIO_API int32_t ca_audio_prepare_room(ca_audio_engine_t* engine, int32_t bus,
+    const ca_audio_room_config_t* config) {
+    using cascaded::audio::BusRoom;
+    if (!engine || bus < CA_AUDIO_BUS_BGM || bus > CA_AUDIO_BUS_VOICE ||
+        !config || !BusRoom::Valid(*config)) return 0;
+    auto& storage = engine->rooms[bus];
+    if (storage) return storage->Matches(*config) ? 1 : 0;
+    try {
+        auto room = std::make_unique<BusRoom>();
+        room->Initialize(engine->sampleRate, *config);
+        storage = std::move(room);
+        return 1;
+    } catch (...) {
+        return 0;
+    }
+}
+
+CA_AUDIO_API int32_t ca_audio_set_room(ca_audio_engine_t* engine, int32_t bus,
+    const ca_audio_room_mix_t* mix, int32_t enabled) {
+    if (!engine || bus < CA_AUDIO_BUS_BGM || bus > CA_AUDIO_BUS_VOICE ||
+        !engine->rooms[bus] || (enabled && (!mix || !cascaded::audio::BusRoom::Valid(*mix)))) return 0;
+    cascaded::audio::MixerCommand cmd{};
+    cmd.kind = cascaded::audio::CmdKind::SetRoom;
+    cmd.i0 = bus;
+    cmd.i1 = enabled;
+    cmd.room = engine->rooms[bus].get();
+    if (enabled) cmd.roomMix = *mix;
+    return engine->PushCommand(cmd) ? 1 : 0;
 }
 
 CA_AUDIO_API void ca_audio_set_voice_gain_pitch(

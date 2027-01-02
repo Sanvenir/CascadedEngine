@@ -169,6 +169,38 @@ struct StereoBiquad {
     }
 };
 
+// A bypassed low-pass must not freeze history that would sound on re-entry.
+// Crossfade on the sample clock, including reversals before the ramp finishes.
+struct OcclusionFilter {
+    StereoBiquad filter;
+    SmoothedFloat mix;
+    bool started = false;
+
+    void ResetState() noexcept {
+        filter.ResetState();
+        started = false;
+    }
+    void Configure(int32_t type, float hz, float rate) noexcept {
+        float wet = type == CA_AUDIO_FILTER_NONE ? 0.f : 1.f;
+        if (!started) mix.Snap(wet);
+        else if (mix.target != wet) mix.SetTarget(wet, static_cast<uint32_t>(rate * .004f));
+        started = true;
+        if (wet > 0) filter.Configure(type, hz, rate);
+    }
+    void ProcessSample(float& l, float& r) noexcept {
+        if (mix.IsSettled()) {
+            if (mix.current > 0) filter.ProcessSample(l, r);
+            return;
+        }
+        float a = l, b = r;
+        filter.ProcessSample(a, b);
+        float amount = mix.Next();
+        l += amount * (a - l);
+        r += amount * (b - r);
+        if (mix.IsSettled() && mix.current == 0) filter.ResetState();
+    }
+};
+
 // Lightweight preallocated Freeverb-style stereo reverb (zero heap alloc on RT thread).
 class FreeverbStereo {
 public:
@@ -258,6 +290,19 @@ struct SpatialOutput {
     bool beyondMaxDistance = false;
 };
 
+inline SpatialOutput EqualPowerPan(float pan, float occlusion, float distGain = 1.0f) noexcept {
+    SpatialOutput out{};
+    // Equal-power stereo panning law: angle in [0, pi/2]
+    float angle = (pan * 0.5f + 0.5f) * (kPi * 0.5f);
+    float occGain = 1.0f - 0.55f * occlusion;
+    out.distanceGain = distGain * occGain;
+    out.leftGain = out.distanceGain * std::cos(angle);
+    out.rightGain = out.distanceGain * std::sin(angle);
+    // Occlusion smoothly sweeps low-pass cutoff from 20 kHz down to 600 Hz.
+    out.lowpassCutoffHz = 20000.0f * std::pow(600.0f / 20000.0f, occlusion);
+    return out;
+}
+
 class ISpatializer {
 public:
     virtual ~ISpatializer() = default;
@@ -332,15 +377,7 @@ public:
             pan = std::clamp(dirX * rx + dirY * ry + dirZ * rz, -1.0f, 1.0f);
         }
 
-        // Equal-power stereo panning law: angle in [0, pi/2]
-        float angle = (pan * 0.5f + 0.5f) * (kPi * 0.5f);
-        float occGain = 1.0f - 0.55f * occlusion;
-        out.distanceGain = distGain * occGain;
-        out.leftGain = out.distanceGain * std::cos(angle);
-        out.rightGain = out.distanceGain * std::sin(angle);
-        // Occlusion smoothly sweeps low-pass cutoff from 20 kHz down to 600 Hz.
-        out.lowpassCutoffHz = 20000.0f * std::pow(600.0f / 20000.0f, occlusion);
-        return out;
+        return EqualPowerPan(pan, occlusion, distGain);
     }
 };
 

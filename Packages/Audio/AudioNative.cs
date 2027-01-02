@@ -187,6 +187,18 @@ internal static unsafe class AudioNative
         nint engine, uint voiceHandle, float posX, float posY, float posZ, float occlusion);
 
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern void ca_audio_set_voice_pan(nint engine, uint voiceHandle, float pan, float occlusion);
+
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int ca_audio_room_version();
+
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int ca_audio_prepare_room(nint engine, int bus, in AudioRoomConfig config);
+
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int ca_audio_set_room(nint engine, int bus, in AudioRoomMix mix, int enabled);
+
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
     internal static extern void ca_audio_set_voice_gain_pitch(
         nint engine, uint voiceHandle, float gain, float pitch);
 

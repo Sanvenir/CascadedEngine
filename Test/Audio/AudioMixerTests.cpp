@@ -353,6 +353,127 @@ void TestSpatialPanningAttenuationFilterDuckingAndReverb() {
     std::cout << "PASS: TestSpatialPanningAttenuationFilterDuckingAndReverb (duckGain=" << stDuck.bgm_duck_gain << "->" << stRecover.bgm_duck_gain << ")\n";
 }
 
+void TestPreparedBusRoom() {
+    Require(ca_audio_room_version() == 1, "Room capability");
+    for (uint32_t rate : {8000u, 44100u, 48000u, 96000u, 192000u}) {
+        auto render = [rate](int block, int bus, int routing, float send) {
+            ca_audio_config_t cfg{rate, 4, 8, CA_AUDIO_DEVICE_OFFLINE, 4.0f};
+            auto* e = ca_audio_engine_create(&cfg);
+            ca_audio_room_config_t c{2, 1, 300, 5500, 120, 6000, 25, .1f, .95f, .3f,
+                500, 700, 0, 0, 400, 1, .1, .2, .12, .2, .2,
+                {{700, 0, .02f}, {450, .5f, .03f}, {200, -.4f, .04f}}, routing == 2 ? 0 : 1};
+            ca_audio_room_mix_t mix{.65, 1, 5000, .2, .1, .15};
+            int child = CA_AUDIO_BUS_SFX;
+            Require(!ca_audio_set_room(e, child, &mix, 1), "Unprepared room");
+            Require(!ca_audio_prepare_room(e, CA_AUDIO_BUS_MASTER, &c) &&
+                !ca_audio_prepare_room(e, CA_AUDIO_BUS_REVERB_RETURN, &c), "Invalid room bus");
+            auto bad = c;
+            bad.pre_delay_ms = 88;
+            Require(!ca_audio_prepare_room(e, child, &bad), "Room delay bounds");
+            bad = c;
+            bad.echoes[1].delay_ms = NAN;
+            Require(!ca_audio_prepare_room(e, child, &bad), "NaN echo delay");
+            Require(ca_audio_prepare_room(e, child, &c) && ca_audio_prepare_room(e, child, &c),
+                "Room setup not idempotent");
+            bad = c;
+            bad.decay_s += 1;
+            Require(!ca_audio_prepare_room(e, child, &bad), "Replaced a live room");
+            auto invalid = mix;
+            invalid.depth = NAN;
+            Require(!ca_audio_set_room(e, child, &invalid, 1), "NaN room depth");
+            std::vector<float> src(1024), buf(rate * 2);
+            src[64] = .4f;
+            uint32_t clip = 0;
+            Require(ca_audio_load_clip_pcm(e, src.data(), src.size(), rate, 1, 0, 0, &clip) == 0, "Room input");
+            auto p = DefaultPlay(clip);
+            p.bus = bus;
+            p.loop = 0;
+            p.reverb_send = send;
+            Require(ca_audio_play(e, &p) != 0, "Room voice");
+            g_RtAllocCount = 0;
+            g_CountRtAllocs = true;
+            Require(ca_audio_set_room(e, child, &mix, 1), "Room mix");
+            if (routing == 0) Require(ca_audio_set_room(e, child, nullptr, 0), "Bypass");
+            for (int i = 0; i < static_cast<int>(rate); i += block) {
+                int count = std::min(block, static_cast<int>(rate) - i);
+                Require(ca_audio_render_offline(e, buf.data() + i * 2, count) == 0, "Room render");
+            }
+            g_CountRtAllocs = false;
+            Require(g_RtAllocCount == 0, "Room allocated on RT thread");
+            for (auto x : buf) Require(std::isfinite(x), "Non-finite room sample");
+            ca_audio_engine_destroy(e);
+            return buf;
+        };
+        const int sfx = CA_AUDIO_BUS_SFX;
+        auto room = render(173, sfx, 1, 0);
+        Require(room == render(800, sfx, 1, .8f), "Exclusive routing or block invariance");
+        Require(room != render(800, sfx, 2, .8f), "Missing optional shared send");
+        Require(room != render(800, sfx, 0, 0), "Room is dry");
+        Require(render(800, CA_AUDIO_BUS_UI, 1, 0) == render(173, CA_AUDIO_BUS_UI, 0, 0),
+            "Room processed another bus");
+        double tail = 0;
+        for (size_t i = rate; i < room.size(); ++i) tail += room[i] * room[i];
+        Require(tail > 1e-9, "Missing late field");
+    }
+    std::cout << "PASS: TestPreparedBusRoom (5 rates, RT allocations=0, isolation, bypass, routing)\n";
+}
+
+void TestOcclusionBypassAndVirtualStart() {
+    ca_audio_config_t cfg{48000, 4, 8, CA_AUDIO_DEVICE_OFFLINE, 4.0f};
+    bool clean = true, timed = true, wet = true;
+    for (int spatial : {0, 1}) {
+        auto* e = ca_audio_engine_create(&cfg);
+        std::vector<float> pcm(12000), buf(4800 * 2);
+        pcm[2047] = .6f;
+        uint32_t clip = 0;
+        Require(ca_audio_load_clip_pcm(e, pcm.data(), pcm.size(), 48000, 1, 0, 0, &clip) == 0, "Occlusion clip");
+        auto p = DefaultPlay(clip);
+        p.spatial = spatial;
+        p.pos_z = -1;
+        p.occlusion = 1;
+        auto h = ca_audio_play(e, &p);
+        ca_audio_render_offline(e, buf.data(), 2048);
+        Require(buf[4094] > 0, "Missing occluded impulse");
+        ca_audio_set_voice_transform(e, h, 0, 0, -1, 0);
+        ca_audio_render_offline(e, buf.data(), 4800);
+        ca_audio_set_voice_transform(e, h, 0, 0, -1, 1);
+        ca_audio_render_offline(e, buf.data(), 1024);
+        for (int i = 0; i < 2048; ++i) clean &= buf[i] == 0;
+        ca_audio_engine_destroy(e);
+    }
+
+    // One impulse at a fixed absolute time, irrespective of how we entered
+    // the virtual pool or how the caller splits the promotion block.
+    for (int route : {0, 1, 2}) for (int block : {64, 256, 800, 1024}) {
+        auto* e = ca_audio_engine_create(&cfg);
+        std::vector<float> pcm(32768), buf(20000 * 2);
+        pcm[8192] = .6f;
+        uint32_t clip = 0;
+        Require(ca_audio_load_clip_pcm(e, pcm.data(), pcm.size(), 48000, 1, 0, 0, &clip) == 0, "Virtual clip");
+        auto p = DefaultPlay(clip);
+        p.spatial = 1;
+        p.reverb_send = .8f;
+        p.pos_z = route == 1 ? -90.f : -1.f;
+        auto h = ca_audio_play(e, &p);
+        ca_audio_render_offline(e, buf.data(), 1024);
+        if (route == 2) ca_audio_set_voice_transform(e, h, 0, 0, -90, 0);
+        ca_audio_render_offline(e, buf.data(), 2048);
+        double cursor = 0;
+        int32_t virt = 0;
+        Require(ca_audio_get_voice_cursor(e, h, &cursor, &virt) && virt == (route != 0), "Virtual setup");
+        timed &= cursor == 3072;
+        ca_audio_set_voice_transform(e, h, 0, 0, -1, 0);
+        for (int i = 0; i < 20000; i += block)
+            ca_audio_render_offline(e, buf.data() + 2*i, std::min(block, 20000-i));
+        Require(ca_audio_get_voice_cursor(e, h, &cursor, &virt) && !virt, "Promotion failed");
+        timed &= cursor == 23072 && buf[5120*2] > .4f;
+        wet &= ComputeStereoRms(buf, 8000).first > 1.e-5f;
+        ca_audio_engine_destroy(e);
+    }
+    std::cout << "Occlusion clean=" << clean << " virtual timing=" << timed << " wet=" << wet << "\n";
+    Require(clean && timed && wet, "Bypass history, virtual timing or reverb send lost");
+}
+
 void TestVoiceStealingAndVirtualizationCursorAccuracy() {
     // Small pool of 2 physical voices + 8 virtual voices
     ca_audio_config_t cfg{48000, 2, 8, CA_AUDIO_DEVICE_OFFLINE, 4.0f};
@@ -575,6 +696,8 @@ int main() {
     TestCaauImportPreloadStreamAndErrors(tempDir);
     TestZeroAllocDeClickLimiterAndNanSanitization();
     TestSpatialPanningAttenuationFilterDuckingAndReverb();
+    TestPreparedBusRoom();
+    TestOcclusionBypassAndVirtualStart();
     TestVoiceStealingAndVirtualizationCursorAccuracy();
     TestAdversarialCaauOverflowStreamReclaimAndBusIsolation(tempDir);
 

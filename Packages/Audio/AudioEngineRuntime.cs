@@ -471,6 +471,53 @@ public sealed class AudioEngineRuntime : IDisposable
         }
     }
 
+    /// <summary>Opt in a non-spatial voice to equal-power pan (-1 left, +1 right).
+    /// Occlusion is independent of listener position and can return to exactly zero.</summary>
+    public void SetVoicePan(uint voiceHandle, float pan, float occlusion = 0f)
+    {
+        lock (gate)
+        {
+            if (disposed || handle == 0) return;
+            AudioNative.ca_audio_set_voice_pan(handle, voiceHandle, pan, occlusion);
+        }
+    }
+
+    public static bool SupportsBusRoom
+    {
+        get
+        {
+            try { return AudioNative.ca_audio_room_version() == 1; }
+            catch (EntryPointNotFoundException) { return false; }
+            catch (DllNotFoundException) { return false; }
+        }
+    }
+
+    /// <summary>Allocate off the audio thread, once per child bus. Repeating
+    /// the same configuration is safe and preserves the existing tail.</summary>
+    public void PrepareBusRoom(AudioBus bus, in AudioRoomConfig config)
+    {
+        lock (gate)
+        {
+            if (disposed || handle == 0) return;
+            if (!SupportsBusRoom)
+                throw new NotSupportedException("Bus rooms require matching V1 managed and native audio packages.");
+            if (AudioNative.ca_audio_prepare_room(handle, (int)bus, config) == 0)
+                throw new InvalidOperationException("Cannot prepare bus room. Check the child bus, ranges and existing configuration.");
+        }
+    }
+
+    /// <summary>Update the prepared insert without changing bus gain, filter, mute or solo.
+    /// Null bypasses the insert and restores normal shared routing.</summary>
+    public void SetBusRoom(AudioBus bus, AudioRoomMix? mix)
+    {
+        lock (gate)
+        {
+            if (disposed || handle == 0) return;
+            if (AudioNative.ca_audio_set_room(handle, (int)bus, mix.GetValueOrDefault(), mix.HasValue ? 1 : 0) == 0)
+                throw new InvalidOperationException("Cannot set bus room. Check preparation, mix ranges and command queue.");
+        }
+    }
+
     public void SetVoiceGainPitch(uint voiceHandle, float gain, float pitch)
     {
         lock (gate)
@@ -542,10 +589,10 @@ public sealed class AudioEngineRuntime : IDisposable
         ArgumentNullException.ThrowIfNull(snapshot);
         var filter = snapshot.MasterLowPassHz < 19500f ? AudioFilterType.LowPass : AudioFilterType.None;
         SetBusParams(AudioBus.Master, snapshot.MasterGain, false, false, filter, snapshot.MasterLowPassHz, 0f);
-        SetBusParams(AudioBus.Bgm, snapshot.BgmGain);
-        SetBusParams(AudioBus.Sfx, snapshot.SfxGain);
-        SetBusParams(AudioBus.Ui, snapshot.UiGain);
-        SetBusParams(AudioBus.Voice, snapshot.VoiceGain);
+        SetBusGain(AudioBus.Bgm, snapshot.BgmGain);
+        SetBusGain(AudioBus.Sfx, snapshot.SfxGain);
+        SetBusGain(AudioBus.Ui, snapshot.UiGain);
+        SetBusGain(AudioBus.Voice, snapshot.VoiceGain);
         SetDucking(snapshot.DuckingEnabled);
     }
 

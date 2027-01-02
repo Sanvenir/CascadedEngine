@@ -169,6 +169,39 @@ CA_AUDIO_API void ca_audio_set_voice_transform(
     uint32_t voice_handle,
     float pos_x, float pos_y, float pos_z,
     float occlusion);
+// Equal-power pan for non-spatial voices. Does not move 3D emitters.
+CA_AUDIO_API void ca_audio_set_voice_pan(ca_audio_engine_t* engine, uint32_t voice_handle,
+    float pan, float occlusion);
+
+// V1 stereo chamber insert. Prepare once per child bus on the control thread.
+// Bounded parameters only; no resource allocation in set/mix or the callback.
+typedef struct ca_audio_room_echo_t {
+    float delay_ms, pan, gain;
+} ca_audio_room_echo_t;
+
+typedef struct ca_audio_room_config_t {
+    float decay_s, bass_decay_s, bass_hz, damping_hz;
+    float wet_low_cut_hz, wet_high_cut_hz, pre_delay_ms;
+    float wall_share, tail_same, tail_cross;
+    float color_low_hz, color_high_hz, color_low_cents, color_high_cents;
+    float echo_cut_hz, color_gain;
+    double color_low_rate, color_high_rate, blend_s, attack_s, release_s;
+    ca_audio_room_echo_t echoes[3];
+    int32_t exclusive_send;
+} ca_audio_room_config_t;
+
+typedef struct ca_audio_room_mix_t {
+    double direct, diffuse, cutoff, walls, rear, depth;
+} ca_audio_room_mix_t;
+
+CA_AUDIO_API int32_t ca_audio_room_version(void);
+// Return 1 on success, 0 on invalid argument, conflicting configuration or queue failure.
+CA_AUDIO_API int32_t ca_audio_prepare_room(ca_audio_engine_t* engine, int32_t bus,
+    const ca_audio_room_config_t* config);
+CA_AUDIO_API int32_t ca_audio_set_room(ca_audio_engine_t* engine, int32_t bus,
+    const ca_audio_room_mix_t* mix, int32_t enabled);
+
+
 CA_AUDIO_API void ca_audio_set_voice_gain_pitch(
     ca_audio_engine_t* engine,
     uint32_t voice_handle,

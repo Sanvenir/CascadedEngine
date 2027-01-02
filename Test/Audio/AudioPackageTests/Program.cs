@@ -64,6 +64,7 @@ internal static class Program
     private static void Main()
     {
         TestImporterAndMetaSettings();
+        TestRoomSnapshotAndPan();
         TestSoundCueCooldownMaxInstancesAndSnapshot();
         TestMoveTrackingNestedSubSceneAndPlayIsolation();
         TestSameFrameMaxInstancesAndCooldownRollback();
@@ -72,6 +73,59 @@ internal static class Program
         TestSamplePhysicsSandboxCuesDecodeAndAudible();
         TestAudioAutoReimportAndHotReload();
         Console.WriteLine("PASS: AudioPackageTests (CAAU importer & .meta, SoundCue rules, same-frame MaxInstances, partial startup survival, Snapshot preservation, 3D-08 move tracking, 3D-09 sub-scene audio, Play/Pause/Stop isolation, PhysicsSandbox3D real .cue decode & audible level, AudioAutoReimporter + AssetHotReloadHub)");
+    }
+
+    private static void TestRoomSnapshotAndPan()
+    {
+        Require(AudioEngineRuntime.SupportsBusRoom, "Audio SDK lacks room support");
+        static float[] Capture(bool snapshot)
+        {
+            using var rt = new AudioEngineRuntime(AudioDeviceMode.Offline);
+            rt.SetBusParams(AudioBus.Bgm, filterType: AudioFilterType.HighPass, filterCutoffHz: 120);
+            rt.PrepareBusRoom(AudioBus.Bgm, AudioRoomConfig.Default);
+            rt.SetBusRoom(AudioBus.Bgm, new AudioRoomMix(.7, 1, 5000, .2, .1, .25));
+            if (snapshot) rt.ApplySnapshot(new AudioMixerSnapshotAsset());
+            var impulse = new float[1024];
+            impulse[512] = .5f;
+            rt.PlayClip(rt.LoadClipPcm(impulse, 48000, 1), new AudioPlayOptions(AudioBus.Bgm));
+            var data = new float[96000];
+            rt.RenderOffline(data);
+            Require(StereoRms(data, 12000).L > 1e-6f, "Silent room after snapshot");
+            rt.PrepareBusRoom(AudioBus.Bgm, AudioRoomConfig.Default);
+            rt.SetBusRoom(AudioBus.Bgm, null);
+            var silence = new float[4096];
+            rt.RenderOffline(silence);
+            Require(StereoRms(silence).L == 0, "Bypass leaked room");
+            return data;
+        }
+        Require(Capture(false).AsSpan().SequenceEqual(Capture(true)), "Snapshot replaced child filter or room");
+        using var rt = new AudioEngineRuntime(AudioDeviceMode.Offline);
+        bool rejected = false;
+        try { rt.PrepareBusRoom(AudioBus.Master, AudioRoomConfig.Default); }
+        catch (InvalidOperationException) { rejected = true; }
+        Require(rejected, "Master accepted insert");
+        var mono = new float[48000];
+        Array.Fill(mono, .1f);
+        var voice = rt.PlayClip(rt.LoadClipPcm(mono, 48000, 1), new AudioPlayOptions(AudioBus.Sfx));
+        var pair = new float[4800];
+        foreach (float pan in new[] { -1f, 0f, 1f })
+        {
+            rt.SetVoicePan(voice, pan);
+            rt.RenderOffline(pair);
+            var (l, r) = StereoRms(pair, 1200);
+            Require(Math.Abs(l*l+r*r-.01) < .00001 &&
+                (pan == 0 ? Math.Abs(l-r) < 1e-5 : pan*(r-l) > .099), "2D equal-power pan");
+        }
+        rt.SetVoicePan(voice, 0, 1);
+        rt.RenderOffline(pair);
+        Require(StereoRms(pair, 1200).L < .035f, "Occlusion did not reduce gain");
+        rt.SetVoicePan(voice, 0);
+        rt.RenderOffline(pair);
+        Require(StereoRms(pair, 1200).L > .07f, "Clear-air gain did not recover");
+        using var none = new AudioEngineRuntime(AudioDeviceMode.Null);
+        none.PrepareBusRoom(AudioBus.Sfx, AudioRoomConfig.Default);
+        none.SetBusRoom(AudioBus.Sfx, new AudioRoomMix(1, 1, 8000, .1, .1));
+        Console.WriteLine("PASS: BusRoom V1 snapshot, bypass, 2D pan, occlusion and Null mode");
     }
 
     private static void TestImporterAndMetaSettings()
